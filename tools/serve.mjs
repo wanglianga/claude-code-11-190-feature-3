@@ -44,14 +44,18 @@ function delayFor(name) {
 
 // Compressible types; production static hosts do the same. The exhibit's
 // budget counts decoded body bytes, so this only helps transfer latency.
+// Cache entries are keyed by content identity (mtime + size) so a rebuild
+// never serves a stale bundle from a long-lived server process.
 const COMPRESSIBLE = new Set([".html", ".js", ".css", ".json", ".bin", ".svg"]);
 const gzipCache = new Map();
 
-function gz(file) {
-  if (gzipCache.has(file)) return gzipCache.get(file);
+function gz(file, stat) {
+  const key = `${stat.mtimeMs}:${stat.size}`;
+  const hit = gzipCache.get(file);
+  if (hit && hit.key === key) return hit.packed;
   const raw = fs.readFileSync(file);
   const packed = zlib.gzipSync(raw, { level: 9 });
-  gzipCache.set(file, packed);
+  gzipCache.set(file, { key, packed });
   return packed;
 }
 
@@ -73,7 +77,7 @@ const server = http.createServer((req, res) => {
     const go = () => {
       const acceptsGzip = String(req.headers["accept-encoding"] ?? "").includes("gzip");
       const compress = acceptsGzip && COMPRESSIBLE.has(ext);
-      const body = compress ? gz(file) : null;
+      const body = compress ? gz(file, stat) : null;
       const headers = {
         "Content-Type": MIME[ext] ?? "application/octet-stream",
         "Content-Length": body ? body.byteLength : stat.size,

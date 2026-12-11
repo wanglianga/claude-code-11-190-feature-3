@@ -15,11 +15,15 @@ export interface TestApi {
   close(): void;
   step(n: number): void;
   pick(model: "A" | "B"): void;
+  lose(): void;
+  restore(): void;
 }
 
 declare global {
   interface Window {
     __pumpTest?: TestApi;
+    /** Fixture-compatible hook: window.testContext("lose" | "restore"). */
+    testContext?: (action: "lose" | "restore") => void;
   }
 }
 
@@ -33,6 +37,8 @@ const EMPTY: ViewSnapshot = {
   interaction: "准备",
   turnProgress: 0,
   request: undefined,
+  drawing: "ok",
+  residentBytes: 0,
 };
 
 const stageLabel = (step: number) => ["整机外观", "打开护罩", "叶轮特写"][step] ?? "整机外观";
@@ -78,11 +84,18 @@ export function App() {
       close: () => controller.closeGuard(),
       step: (n) => controller.setStep(n as 0 | 1 | 2),
       pick: (model) => controller.selectPump(model),
+      lose: () => controller.renderer?.loseContext(),
+      restore: () => controller.renderer?.restoreContext(),
+    };
+    window.testContext = (action) => {
+      if (action === "lose") controller.renderer?.loseContext();
+      else controller.renderer?.restoreContext();
     };
     return () => {
       unsub();
       controller.dispose();
       delete window.__pumpTest;
+      delete window.testContext;
     };
   }, []);
 
@@ -112,6 +125,13 @@ export function App() {
               </>
             )}
           </div>
+          {view.drawing === "lost" && (
+            <div className="context-lost" data-testid="context-lost" role="status">
+              <b>画面暂不可用 · 讲解可继续</b>
+              <span>已保存当前步骤、朝向与零件位置，说明仍可阅读。</span>
+              <span>画面恢复后自动继续；未确认的切换可在恢复后重试。</span>
+            </div>
+          )}
           <div className={`readout ${busy ? "is-busy" : ""}`} data-testid="readout">
             <div className="readout-main">
               <span className="tag" data-testid="model-tag">{view.displayed.model} 型水泵</span>
@@ -140,6 +160,7 @@ export function App() {
           exhibit={exhibit}
           view={view}
           busy={busy}
+          drawing={view.drawing}
           onStep={(step) => controllerRef.current?.setStep(step)}
           onSelectPump={(id) => controllerRef.current?.selectPump(id)}
           onNudge={(delta) => controllerRef.current?.nudge(delta)}

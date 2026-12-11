@@ -120,6 +120,27 @@ export function InstrumentPanel({ view, exhibit, catalog, firstFrameMs }: Props)
         </ol>
       </div>
 
+      <div className="recovery-log">
+        <h3>绘图能力暂失 / 恢复记录</h3>
+        <p className="muted recovery-baseline" data-testid="recovery-baseline">
+          平时留存资料 {fmtK(view.residentBytes)}（当前展品整机 + 叶轮，CPU 留存）· 恢复内存上限 {fmtK(view.residentBytes * 2)}
+          {snap.recoveries.length > 0 && ` · 重复失效峰值 ${fmtK(snap.recoveryPeakBytes)}`}
+        </p>
+        {snap.recoveries.length === 0 && <p className="muted">尚未发生画面暂失。暂失与恢复会记录在这里：留存、重新取得、首幅等待与峰值。</p>}
+        <ul data-testid="recovery-list">
+          {snap.recoveries.map((r) => (
+            <li key={r.id} data-testid="recovery-item" className={r.peakBytes > r.limitBytes ? "over" : ""}>
+              <span className="rec-title">#{r.id} 保留 {r.confirmed}{r.cancelled ? ` · 已取消未确认：${r.cancelled}` : ""}</span>
+              <span className="mono">首幅 {r.firstCorrectFrameMs !== undefined ? `${r.firstCorrectFrameMs.toFixed(0)} ms` : "…"}</span>
+              <span className="mono">失效时 {fmtK(r.memAtLossBytes)}</span>
+              <span className="mono">峰值 {fmtK(r.peakBytes)} / {fmtK(r.limitBytes)}</span>
+              <span className="mono">网络 {r.networkBytes} B · 本地 {fmtK(r.localBytes)}</span>
+              <span className="mono">{r.refetched ? "重复取得了已可用展品" : "未重复取得展品"}</span>
+            </li>
+          ))}
+        </ul>
+      </div>
+
       <footer className="panel-foot">
         <span className="mono">
           当前请求 {view.request ? `${view.request.kind} → ${view.request.targetModel} · ${view.request.targetStep}` : "空闲"}

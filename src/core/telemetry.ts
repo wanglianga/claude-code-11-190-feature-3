@@ -16,10 +16,48 @@ export interface RequestRecord {
 export interface EventRecord {
   id: number;
   at: number;
-  kind: "lap" | "open" | "close" | "revisit" | "switch" | "rapid";
+  kind: "lap" | "open" | "close" | "revisit" | "switch" | "rapid" | "context";
   detail: string;
   bytes: number;
   waitMs: number;
+}
+
+/**
+ * One drawing-capability loss → restore cycle.
+ *
+ * Memory accounting model (see README): the recovery reserve is measured
+ * against the *confirmed* exhibit's complete resident data (home + impeller
+ * fragments held on the CPU). `memAtLossBytes` is what the reserve holds the
+ * moment drawing fails (GPU objects are destroyed with the context, so only
+ * the CPU copy remains); `peakBytes` is the high-water mark while rebuilding
+ * (CPU copy + freshly uploaded GPU buffers). Both must stay within
+ * `limitBytes` = 2 × the exhibit's resident data.
+ */
+export interface RecoveryRecord {
+  id: number;
+  lostAt: number;
+  restoredAt?: number;
+  firstCorrectFrameAt?: number;
+  /** restoredAt → first frame drawn again with the confirmed identity. */
+  firstCorrectFrameMs?: number;
+  /** Identity preserved across the loss, e.g. "A · 拆开护罩". */
+  confirmed: string;
+  /** Unconfirmed switch/step cancelled by the loss (visitor may retry). */
+  cancelled?: string;
+  /** CPU-resident bytes of the confirmed exhibit, retained through the loss. */
+  retainedBytes: number;
+  /** Recovery reserve in use at the moment of loss (GPU already gone). */
+  memAtLossBytes: number;
+  /** Peak reserve while rebuilding (CPU copy + re-uploaded GPU buffers). */
+  peakBytes: number;
+  /** 2 × the confirmed exhibit's resident data. */
+  limitBytes: number;
+  /** Bytes fetched from the network during recovery (must be 0). */
+  networkBytes: number;
+  /** Bytes re-acquired from the local retained copy (GPU re-upload). */
+  localBytes: number;
+  /** True when a repeated loss re-fetched already-available exhibit data. */
+  refetched: boolean;
 }
 
 export interface StageRecord {
@@ -62,10 +100,12 @@ class Telemetry {
   requests: RequestRecord[] = [];
   stages: StageRecord[] = [];
   events: EventRecord[] = [];
+  recoveries: RecoveryRecord[] = [];
   marks: Marks = { bootAt: performance.now() };
   private nextEvent = 1;
   private nextRequest = 1;
   private nextStage = 1;
+  private nextRecovery = 1;
 
   subscribe(fn: () => void): () => void {
     listeners.add(fn);
@@ -76,6 +116,7 @@ class Telemetry {
     this.requests = [];
     this.stages = [];
     this.events = [];
+    this.recoveries = [];
     this.marks = { bootAt: this.bootAt };
     emit();
   }
@@ -91,6 +132,7 @@ class Telemetry {
   }
 
   finishRequest(record: RequestRecord, bytes: number) {
+    if (record.status !== "loading") return record;
     record.bytes = bytes;
     record.finishedAt = performance.now();
     record.status = "ok";
@@ -99,8 +141,17 @@ class Telemetry {
   }
 
   failRequest(record: RequestRecord) {
+    if (record.status !== "loading") return;
     record.finishedAt = performance.now();
     record.status = "error";
+    emit();
+  }
+
+  /** In-flight body dropped because drawing capability was lost. */
+  abortRequest(record: RequestRecord) {
+    if (record.status !== "loading") return;
+    record.finishedAt = performance.now();
+    record.status = "aborted";
     emit();
   }
 
@@ -144,6 +195,60 @@ class Telemetry {
     return stage;
   }
 
+  // ---- drawing-capability recovery ----------------------------------------
+
+  /** Drawing just failed: open a recovery record with the retained baseline. */
+  beginRecovery(init: {
+    confirmed: string;
+    cancelled?: string;
+    retainedBytes: number;
+    memAtLossBytes: number;
+    limitBytes: number;
+  }): RecoveryRecord {
+    const record: RecoveryRecord = {
+      id: this.nextRecovery++,
+      lostAt: performance.now(),
+      confirmed: init.confirmed,
+      cancelled: init.cancelled,
+      retainedBytes: init.retainedBytes,
+      memAtLossBytes: init.memAtLossBytes,
+      peakBytes: init.memAtLossBytes,
+      limitBytes: init.limitBytes,
+      networkBytes: 0,
+      localBytes: 0,
+      refetched: false,
+    };
+    this.recoveries.push(record);
+    this.logEvent("context", `画面暂失：保留 ${init.confirmed}`, 0, 0);
+    emit();
+    return record;
+  }
+
+  /** Capability restored and GPU buffers rebuilt from the retained copy. */
+  markRecoveryRestored(localBytes: number, peakBytes: number) {
+    const record = this.recoveries[this.recoveries.length - 1];
+    if (!record || record.restoredAt !== undefined) return;
+    record.restoredAt = performance.now();
+    record.localBytes = localBytes;
+    record.peakBytes = Math.max(record.peakBytes, peakBytes);
+    emit();
+  }
+
+  /** First frame with the confirmed identity drawn again after a restore. */
+  markRecoveryFirstFrame() {
+    const record = this.recoveries[this.recoveries.length - 1];
+    if (!record || record.restoredAt === undefined || record.firstCorrectFrameAt !== undefined) return;
+    record.firstCorrectFrameAt = performance.now();
+    record.firstCorrectFrameMs = record.firstCorrectFrameAt - record.restoredAt;
+    this.logEvent("context", `画面恢复：${record.confirmed}`, 0, record.firstCorrectFrameMs);
+    emit();
+  }
+
+  /** Peak recovery reserve across every loss in this session. */
+  recoveryPeakBytes(): number {
+    return this.recoveries.reduce((peak, r) => Math.max(peak, r.peakBytes), 0);
+  }
+
   markFirstFrame() {
     if (this.marks.firstFrameAt === undefined) {
       // Navigation-relative: the kiosk's requirement is about the visitor's
@@ -178,6 +283,8 @@ class Telemetry {
       requests: this.requests.map((r) => ({ ...r })),
       stages: this.stages.map((s) => ({ ...s })),
       events: this.events.map((e) => ({ ...e })),
+      recoveries: this.recoveries.map((r) => ({ ...r })),
+      recoveryPeakBytes: this.recoveryPeakBytes(),
       marks: { ...this.marks },
       impellerBytes: this.bytesForSuffix(":detail"),
       firstLapBytes: this.receivedBytesBefore(this.marks.firstFullTurnAt),

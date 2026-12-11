@@ -10,6 +10,14 @@
 //               pump atomically (mesh, step, labels, presence) when its home
 //               mesh lands. Stale bodies can never replace the view.
 // Turntable   : drag with inertia + arrow keys; first full turn recorded.
+// Context loss: the displayed identity is always fully CPU-resident (commits
+//               are gated on residence), so a lost GL context never strands
+//               the tour. On loss the pending unconfirmed request is
+//               cancelled, in-flight fetches are aborted, and the simulation
+//               freezes with step/orientation/notes still readable. On
+//               restore the renderer re-uploads the retained CPU copy — no
+//               network, no sibling pump — and the first correct frame is
+//               timed against the 900 ms budget.
 
 import { parseMesh, type MeshContainer } from "./mesh";
 import { Renderer, type RenderState, type Step } from "./renderer";
@@ -66,6 +74,10 @@ export interface ViewSnapshot {
   interaction: string;
   turnProgress: number;
   bootError?: string;
+  /** "lost" while the GL context is gone: canvas blank, tour state readable. */
+  drawing: "ok" | "lost";
+  /** CPU-resident bytes of the confirmed exhibit (the recovery reserve). */
+  residentBytes: number;
 }
 
 export interface Hooks {
@@ -103,6 +115,9 @@ export class Controller {
   private turnProgress = 0;
   private disposed = false;
   private visited: Set<string> | undefined;
+  private drawing: "ok" | "lost" = "ok";
+  private inFlight = new Set<AbortController>();
+  private awaitingRecoveryFrame = false;
   bootError: string | undefined;
 
   constructor(public canvas: HTMLCanvasElement, hooks: Hooks) {
@@ -111,6 +126,15 @@ export class Controller {
 
   private key(model: PumpId, kind: "home" | "detail") {
     return `${model}:${kind}`;
+  }
+
+  /** CPU-resident bytes of the confirmed exhibit's fragments (recovery reserve). */
+  residentBytes(): number {
+    const model = this.displayed.model;
+    let total = 0;
+    total += this.meshes.get(this.key(model, "home"))?.bytes ?? 0;
+    total += this.meshes.get(this.key(model, "detail"))?.bytes ?? 0;
+    return total;
   }
 
   snapshot(): ViewSnapshot {
@@ -128,6 +152,8 @@ export class Controller {
       interaction: this.interaction,
       turnProgress: this.turnProgress,
       bootError: this.bootError,
+      drawing: this.drawing,
+      residentBytes: this.residentBytes(),
     };
   }
 
@@ -168,7 +194,10 @@ export class Controller {
       // Build the GL context only once the body is in hand: SwiftShader's
       // context creation blocks the main thread and otherwise stalls the
       // fetch callback behind it under CI emulation.
-      this.renderer = new Renderer(this.canvas);
+      this.renderer = new Renderer(this.canvas, {
+        onLost: () => this.handleContextLost(),
+        onRestored: () => this.handleContextRestored(),
+      });
       this.bindInput();
       this.current = { model: exhibit.id, step: 0 };
       this.displayed = {
@@ -191,11 +220,74 @@ export class Controller {
   }
 
   private async fetchMesh(url: string, record: RequestRecord): Promise<ArrayBuffer> {
-    const response = await fetch(url, { cache: "no-store" });
-    if (!response.ok) throw new Error(`资源读取失败 ${response.status}`);
-    const buffer = await response.arrayBuffer();
-    telemetry.finishRequest(record, buffer.byteLength);
-    return buffer;
+    const abort = new AbortController();
+    this.inFlight.add(abort);
+    try {
+      const response = await fetch(url, { cache: "no-store", signal: abort.signal });
+      if (!response.ok) throw new Error(`资源读取失败 ${response.status}`);
+      const buffer = await response.arrayBuffer();
+      telemetry.finishRequest(record, buffer.byteLength);
+      return buffer;
+    } catch (error) {
+      if (abort.signal.aborted) telemetry.abortRequest(record);
+      else telemetry.failRequest(record);
+      throw error;
+    } finally {
+      this.inFlight.delete(abort);
+    }
+  }
+
+  // ---- drawing capability loss / restore -----------------------------------
+  //
+  // Invariant that makes recovery instant: the *displayed* identity is always
+  // fully CPU-resident (step/pump commits are gated on residence). So when the
+  // GL context dies, everything the confirmed view needs is already local.
+
+  private handleContextLost() {
+    if (this.drawing === "lost" || this.disposed) return;
+    this.drawing = "lost";
+    // An unconfirmed switch/step never reached the visitor; cancel it so the
+    // restored view shows only the last confirmed exhibit + step. The visitor
+    // can retry it once drawing is back.
+    let cancelled: string | undefined;
+    if (this.request) {
+      cancelled = this.request.kind === "pump"
+        ? `换泵 → ${this.request.targetModel}`
+        : `步骤 → ${this.request.targetStep}`;
+      this.request = undefined;
+    }
+    // Drop every in-flight body: recovery itself must not spend the network,
+    // and a late sibling fragment must never become "the recovery fetched
+    // another pump".
+    for (const abort of this.inFlight) abort.abort();
+    this.inFlight.clear();
+    this.detailInFlight = false;
+    // Freeze the scene exactly as recorded: orientation, guard, focus and the
+    // selected part stay put while the canvas is blank.
+    this.drag = undefined;
+    this.velocity = 0;
+    const retained = this.residentBytes();
+    telemetry.beginRecovery({
+      confirmed: `${this.displayed.model} · ${this.exhibit?.steps[this.displayed.step]?.title ?? this.displayed.step}`,
+      cancelled,
+      retainedBytes: retained,
+      memAtLossBytes: retained, // GPU objects died with the context
+      limitBytes: retained * 2,
+    });
+    this.interaction = "画面暂不可用";
+    this.notify();
+  }
+
+  private handleContextRestored() {
+    if (this.disposed) return;
+    this.drawing = "ok";
+    // The renderer has already re-uploaded the retained CPU copy (no network
+    // involved). Account the rebuild: CPU reserve + fresh GPU buffers.
+    const gpuBytes = this.renderer.gpuBytesNow();
+    telemetry.markRecoveryRestored(gpuBytes, this.residentBytes() + gpuBytes);
+    this.awaitingRecoveryFrame = true;
+    this.interaction = "画面已恢复";
+    this.notify();
   }
 
   /** Load the impeller fragment for `model` (at most once). */
@@ -310,6 +402,7 @@ export class Controller {
 
   setStep(step: Step) {
     if (!this.exhibit || !this.renderer) return;
+    if (this.drawing === "lost") return; // buttons explain; retry after restore
     const model = this.current.model;
     if (this.request) {
       // A pump switch owns the commit; pending pump targets keep their place.
@@ -337,10 +430,13 @@ export class Controller {
       const kind = target === 1 ? "open" : "close";
       telemetry.logEvent(kind, target === 1 ? "打开护罩" : "合回护罩");
     }
-    if (step === 2 && !this.meshes.has(this.key(model, "detail"))) {
+    if (step >= 1 && !this.meshes.has(this.key(model, "detail"))) {
+      // Opening the guard reveals the impeller, so any internals step waits
+      // for the fragment the same way step 2 does: hold a pending request and
+      // commit the whole identity when it lands (never a partial view).
       const record = telemetry.requests.find((r) => r.key === this.key(model, "detail") && r.status === "loading");
       this.request = {
-        kind: "step", targetModel: model, targetStep: 2,
+        kind: "step", targetModel: model, targetStep: step,
         guardWasOpen: this.guardOpen >= 0.5, startedAt: performance.now(), record,
       };
       this.notify();
@@ -358,6 +454,7 @@ export class Controller {
 
   selectPump(model: PumpId) {
     if (!this.catalog || !this.exhibit || !this.renderer) return;
+    if (this.drawing === "lost") return; // unconfirmed switches wait for restore
     if (model === this.current.model && !this.request) return;
     if (this.request?.kind === "pump" && this.request.targetModel === model) return;
     // A pump switch supersedes any pending step request; the older fragment,
@@ -433,10 +530,14 @@ export class Controller {
     this.notify();
   }
 
-  nudge(delta: number) { this.addAngle(delta); }
+  nudge(delta: number) {
+    if (this.drawing === "lost") return; // saved orientation stays put
+    this.addAngle(delta);
+  }
 
   /** Test/automation helper: set the absolute turntable angle. */
   setAngle(angle: number) {
+    if (this.drawing === "lost") return;
     if (this.turnStartAngle === undefined) {
       this.turnStartAngle = this.angle;
       telemetry.markFirstRotate();
@@ -458,6 +559,7 @@ export class Controller {
     canvas.setAttribute("role", "img");
     canvas.setAttribute("aria-label", "可旋转的水泵模型：拖动或按左右方向键转动");
     canvas.addEventListener("pointerdown", (event) => {
+      if (this.drawing === "lost") return;
       this.drag = { lastX: event.clientX, lastT: performance.now() };
       this.velocity = 0;
       try { canvas.setPointerCapture(event.pointerId); } catch { /* ignore */ }
@@ -482,12 +584,14 @@ export class Controller {
     canvas.addEventListener("pointerup", release);
     canvas.addEventListener("pointercancel", release);
     canvas.addEventListener("keydown", (event) => {
+      if (this.drawing === "lost") return;
       if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
         event.preventDefault();
         this.addAngle(event.key === "ArrowLeft" ? -0.2 : 0.2);
       }
     });
     canvas.addEventListener("click", (event) => {
+      if (this.drawing === "lost") return;
       const picked = this.renderer.pick(stateOf(this), event.clientX, event.clientY);
       this.selectedPart = picked?.id;
       this.notify();
@@ -507,12 +611,25 @@ export class Controller {
       if (this.disposed) { this.running = false; return; }
       const dt = Math.min(0.05, Math.max(0, (now - this.lastFrameAt) / 1000));
       this.lastFrameAt = now;
+      // While drawing is unavailable the scene is frozen: simulation state
+      // (orientation, guard, focus) is exactly what the visitor last saw.
+      if (this.drawing === "lost") {
+        this.raf = requestAnimationFrame(tick);
+        return;
+      }
       this.stepSimulation(dt);
       const drawn = this.renderer.draw(this.renderState());
       if (drawn && !this.firstFrameSent) {
         this.firstFrameSent = true;
         telemetry.markFirstFrame();
         this.hooks.onFirstFrame(telemetry.marks.firstFrameFromNav ?? performance.now());
+      }
+      if (drawn && this.awaitingRecoveryFrame) {
+        // First frame after a restore already carries the confirmed identity:
+        // the GPU buffers were rebuilt from the retained copy before the loop
+        // resumed, and pending unconfirmed work was cancelled at the loss.
+        this.awaitingRecoveryFrame = false;
+        telemetry.markRecoveryFirstFrame();
       }
       this.raf = requestAnimationFrame(tick);
     };
@@ -542,6 +659,7 @@ export class Controller {
     }
     const focusTarget = this.current.step === 2 ? 1 : 0;
     this.focus += (focusTarget - this.focus) * Math.min(1, dt * 3.4);
+    if (Math.abs(focusTarget - this.focus) < 0.001) this.focus = focusTarget;
   }
 
   /** Whether both fragments for the current pump are resident. */
@@ -549,9 +667,56 @@ export class Controller {
     return this.meshes.has(this.key(model, "home")) && this.meshes.has(this.key(model, "detail"));
   }
 
+  /** Acceptance helper: stash the currently presented frame as the baseline. */
+  stashFrameBaseline() {
+    if (!this.renderer || this.drawing === "lost") return undefined;
+    this.frameBaseline = this.renderer.captureFrame(this.renderState());
+    const base = this.frameBaseline;
+    return base && { width: base.width, height: base.height, hash: base.hash };
+  }
+
+  /**
+   * Acceptance helper: draw the current scene and compare with the stashed
+   * baseline pixel-by-pixel. Reports exact identity plus a near-identical
+   * ratio, so the harness can demand a matching frame without flaking on
+   * sub-percent software-renderer jitter.
+   */
+  compareFrameBaseline() {
+    const base = this.frameBaseline;
+    if (!this.renderer || this.drawing === "lost" || !base) return undefined;
+    const now = this.renderer.captureFrame(this.renderState());
+    if (!now) return undefined;
+    const sameSize = now.width === base.width && now.height === base.height;
+    let changed = 0;
+    let maxDelta = 0;
+    if (sameSize) {
+      const a = base.pixels;
+      const b = now.pixels;
+      for (let i = 0; i < a.length; i += 4) {
+        const d = Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]);
+        if (d > 6) {
+          changed += 1;
+          if (d > maxDelta) maxDelta = d;
+        }
+      }
+    }
+    return {
+      hashBefore: base.hash,
+      hashAfter: now.hash,
+      identical: sameSize && changed === 0,
+      widthMatch: sameSize,
+      changedPct: sameSize ? (changed / (base.width * base.height)) * 100 : 100,
+      maxDelta,
+    };
+  }
+
+  private frameBaseline: { width: number; height: number; hash: string; pixels: Uint8Array } | undefined;
+
   dispose() {
     this.disposed = true;
     this.velocity = 0;
+    for (const abort of this.inFlight) abort.abort();
+    this.inFlight.clear();
     if (this.raf) cancelAnimationFrame(this.raf);
     this.running = false;
     for (const key of [...this.meshes.keys()]) this.meshes.delete(key);

@@ -161,6 +161,8 @@ interface MeshGpu {
   vao: WebGLVertexArrayObject;
   indexBuffer: WebGLBuffer;
   parts: PartRecord[];
+  /** GPU-side bytes (vertex + index buffers) for recovery accounting. */
+  gpuBytes: number;
 }
 
 function makeGpu(gl: WebGL2RenderingContext, mesh: MeshContainer): MeshGpu {
@@ -180,7 +182,15 @@ function makeGpu(gl: WebGL2RenderingContext, mesh: MeshContainer): MeshGpu {
   gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, mesh.indices, gl.STATIC_DRAW);
   gl.bindVertexArray(null);
   const parts = [...mesh.parts].sort((a, b) => a.vertexStart - b.vertexStart);
-  return { vao, indexBuffer, parts };
+  const gpuBytes = mesh.vertexBytes.byteLength + mesh.indices.byteLength;
+  return { vao, indexBuffer, parts, gpuBytes };
+}
+
+export interface RendererHooks {
+  /** Context was just lost (event already preventDefaulted). */
+  onLost?: () => void;
+  /** Context restored and GPU buffers rebuilt from the CPU copies. */
+  onRestored?: () => void;
 }
 
 export class Renderer {
@@ -192,8 +202,10 @@ export class Renderer {
   private lost = false;
   private loseExt: WEBGL_lose_context | null = null;
   private resources: { home: MeshContainer; detail?: MeshContainer } | undefined;
+  private hooks: RendererHooks;
 
-  constructor(public canvas: HTMLCanvasElement) {
+  constructor(public canvas: HTMLCanvasElement, hooks: RendererHooks = {}) {
+    this.hooks = hooks;
     const gl = canvas.getContext("webgl2", {
       antialias: true,
       alpha: false,
@@ -204,11 +216,7 @@ export class Renderer {
     if (!gl) throw new Error("此设备不支持 WebGL2");
     this.gl = gl;
     this.program = this.buildProgram();
-    gl.enable(gl.DEPTH_TEST);
-    gl.depthFunc(gl.LEQUAL);
-    gl.enable(gl.CULL_FACE);
-    gl.cullFace(gl.BACK);
-    gl.clearColor(0.043, 0.072, 0.094, 1);
+    this.initGlState();
     // Warm the GL pipeline with the same program on a tiny scratch draw so the
     // first visible frame does not pay first-draw stalls (SwiftShader/lavapipe
     // emulation in CI pays ~1s otherwise; real kiosk GPUs are unaffected).
@@ -223,16 +231,32 @@ export class Renderer {
     canvas.addEventListener("webglcontextlost", (event) => {
       event.preventDefault();
       this.lost = true;
+      this.hooks.onLost?.();
     });
     canvas.addEventListener("webglcontextrestored", () => {
       this.lost = false;
       this.program = this.buildProgram();
+      // A restored context comes back with DEFAULT state: every enable,
+      // depth/cull mode and the clear color must be re-applied, or the next
+      // frame draws unculled, unordered and on the wrong background.
+      this.initGlState();
       // All GPU objects (VAOs, buffers, textures) were destroyed with the
       // context; drop the cached handles so upload() recreates them from the
       // CPU-resident mesh data.
       this.meshes.clear();
       if (this.resources) this.upload(this.resources);
+      this.hooks.onRestored?.();
     });
+  }
+
+  /** One-time GL state; also re-applied after every context restore. */
+  private initGlState() {
+    const gl = this.gl;
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LEQUAL);
+    gl.enable(gl.CULL_FACE);
+    gl.cullFace(gl.BACK);
+    gl.clearColor(0.043, 0.072, 0.094, 1);
   }
 
   private buildProgram(): WebGLProgram {
@@ -280,6 +304,35 @@ export class Renderer {
 
   frameCount() {
     return this.frames;
+  }
+
+  /** GPU-side bytes currently held for the uploaded fragments. */
+  gpuBytesNow(): number {
+    let total = 0;
+    for (const mesh of this.meshes.values()) total += mesh.gpuBytes;
+    return total;
+  }
+
+  /**
+   * Draw one frame synchronously and read back the presented pixels. Used by
+   * the acceptance harness to prove the frame after a restore matches the
+   * frame before the loss (same parts, same orientation). readPixels runs in
+   * the same task as the draw, so preserveDrawingBuffer=false stays valid.
+   */
+  captureFrame(state: RenderState): { width: number; height: number; hash: string; pixels: Uint8Array } | undefined {
+    if (!this.draw(state)) return undefined;
+    const gl = this.gl;
+    const width = this.canvas.width;
+    const height = this.canvas.height;
+    const pixels = new Uint8Array(width * height * 4);
+    gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    // FNV-1a over the full frame; cheap enough at kiosk resolutions.
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < pixels.length; i++) {
+      hash ^= pixels[i];
+      hash = Math.imul(hash, 0x01000193);
+    }
+    return { width, height, hash: (hash >>> 0).toString(16).padStart(8, "0"), pixels };
   }
 
   private camera(focus: number) {
